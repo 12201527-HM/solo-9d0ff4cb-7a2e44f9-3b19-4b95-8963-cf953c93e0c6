@@ -353,3 +353,213 @@ async def test_07_recovery_revokes_stale_load_then_confirms_release(client):
     r2 = await client.post("/api/deployments", json={
         "model_name": "new-tenant", "mem_per_replica_mb": 7000, "replica_count": 1})
     assert r2.status_code == 201, r2.text
+
+
+@pytest.mark.asyncio
+async def test_08_loaded_replica_node_lost_flips_to_unverified_but_keeps_hold(client):
+    """核心缺陷回归：已确认可用的单副本部署，承载节点失联后必须立即转待核，
+    节点页显示离线；显存继续占用、副本不被撤销。"""
+    r = await client.post("/api/deployments", json={
+        "model_name": "solo", "mem_per_replica_mb": 3000, "replica_count": 1})
+    dep_id = r.json()["id"]
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    rep = dep["replicas"][0]
+    assert rep["status"] == "LOADED"
+    nid = rep["node_id"]
+    rid = rep["id"]
+
+    # 注入失联并驱动健康探测（健康监测是生产中节点页“离线”的来源）
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "unreachable"})
+    await service.health_monitor_once()
+
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["online"] is False  # 节点页：离线
+    dep = (await client.get(f"/api/deployments/{dep_id}")).json()
+    assert dep["status"] == "UNVERIFIED"  # 部署页：不得再显示可用
+    cur_rep = next(x for x in dep["replicas"] if x["id"] == rid)
+    assert cur_rep["status"] == "UNVERIFIED"
+    # 显存仍按原副本占用，没有被撤销/释放
+    assert book[nid]["used_mb"] == 3000 and book[nid]["free_mb"] == 5192
+
+    # 失联期间反复探测/轮询：状态保持待核、占用保持、不产生释放动作
+    await service.health_monitor_once()
+    await service.poll_loading()
+    await service.poll_releasing()
+    dep = (await client.get(f"/api/deployments/{dep_id}")).json()
+    assert dep["status"] == "UNVERIFIED"
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 3000
+    cur_rep = next(x for x in dep["replicas"] if x["id"] == rid)
+    assert cur_rep["status"] == "UNVERIFIED" and cur_rep["released_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_09_recovery_verifies_loaded_current_epoch_then_available_again(client):
+    """节点恢复后：核实当前轮副本确实仍已加载，才恢复可用（不是探活成功即可用）。"""
+    r = await client.post("/api/deployments", json={
+        "model_name": "back-online", "mem_per_replica_mb": 1200, "replica_count": 1})
+    dep_id = r.json()["id"]
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    rid = dep["replicas"][0]["id"]
+    nid = dep["replicas"][0]["node_id"]
+    sim_state = (client._transport._a.app.state if nid == "node-a"  # type: ignore[attr-defined]
+                 else client._transport._b.app.state)
+    # 失联期间节点上的副本仍然真实存在（loaded），模拟承载进程未掉显存
+    assert sim_state.replicas[rid]["status"] == "loaded"
+
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "unreachable"})
+    await service.health_monitor_once()
+    dep = (await client.get(f"/api/deployments/{dep_id}")).json()
+    assert dep["status"] == "UNVERIFIED"
+
+    # 恢复连通：自动对账核实当前 epoch 副本确实 loaded -> 补确认回可用
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "normal"})
+    await service.health_monitor_once()
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    cur_rep = next(x for x in dep["replicas"] if x["id"] == rid)
+    assert cur_rep["status"] == "LOADED" and cur_rep["epoch"] == 1
+    # 占用原样保留，没有发生过撤销/释放
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 1200
+    assert cur_rep["released_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_10_recovery_no_replica_confirms_release_and_allows_retry(client):
+    """恢复核实发现节点上当前轮无副本：确认释放占用 -> 失败可重试，重试后成功。"""
+    r = await client.post("/api/deployments", json={
+        "model_name": "vanish", "mem_per_replica_mb": 2200, "replica_count": 1})
+    dep_id = r.json()["id"]
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    rid = dep["replicas"][0]["id"]
+    nid = dep["replicas"][0]["node_id"]
+    sim_state = (client._transport._a.app.state if nid == "node-a"  # type: ignore[attr-defined]
+                 else client._transport._b.app.state)
+
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "unreachable"})
+    await service.health_monitor_once()
+    assert (await client.get(f"/api/deployments/{dep_id}")).json()["status"] == "UNVERIFIED"
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 2200  # 待核期间占用保留
+
+    # 节点“重启”：本地副本记录消失，恢复后核实应为无残留
+    sim_state.replicas.pop(rid, None)
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "normal"})
+    await service.health_monitor_once()  # 触发自动对账
+    dep = await wait_for(client, dep_id, {"FAILED"}, timeout=10)
+    cur_rep = next(x for x in dep["replicas"] if x["id"] == rid)
+    assert cur_rep["status"] in {"RELEASED", "LOAD_FAILED"}
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 0  # 确认释放后显存才可重新分配
+
+    # 失败可重试：新 epoch 加载成功
+    r2 = await client.post(f"/api/deployments/{dep_id}/retry")
+    assert r2.status_code == 200
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    assert dep["epoch"] == 2
+    new_rep = next(x for x in dep["replicas"] if x["epoch"] == 2)
+    assert new_rep["status"] == "LOADED"
+
+
+@pytest.mark.asyncio
+async def test_11_reloss_during_verification_keeps_unverified_and_hold(client):
+    """待核期间核实再次失联：继续待核、继续占用，不得提前释放。"""
+    r = await client.post("/api/deployments", json={
+        "model_name": "flap", "mem_per_replica_mb": 1800, "replica_count": 1})
+    dep_id = r.json()["id"]
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    nid = dep["replicas"][0]["node_id"]
+
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "unreachable"})
+    await service.health_monitor_once()
+    dep = (await client.get(f"/api/deployments/{dep_id}")).json()
+    assert dep["status"] == "UNVERIFIED"
+
+    # 手动对账撞上再次失联（本来就失联，结果等价）：必须保持待核并说明原因
+    rec = (await client.post(f"/api/deployments/{dep_id}/reconcile")).json()
+    assert rec["status"] == "UNVERIFIED"
+    assert any("失联" in note or "不可达" in note for note in rec["reconcile_notes"])
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 1800
+
+    # 短暂恢复后再次失联（抖动）：只要核实未完成，就一直是待核+占用
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "normal"})
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "unreachable"})
+    await service.health_monitor_once()
+    rec = (await client.post(f"/api/deployments/{dep_id}/reconcile")).json()
+    assert rec["status"] == "UNVERIFIED"
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 1800
+    assert all(x["status"] not in {"RELEASED", "LOAD_FAILED"} for x in rec["replicas"])
+
+
+@pytest.mark.asyncio
+async def test_12_stale_observation_fenced_off_and_never_releases_early(client, monkeypatch):
+    """健康探测/手动对账交错：旧核实结果不得覆盖新状态，也不得提前释放显存。
+
+    构造：待核副本发起一次手动对账（在途），尚未落库时先被另一流程推进；
+    随后让在途对账拿到一个“节点无副本(unknown)”的旧结果——栅栏必须拒绝它，
+    副本维持新状态、显存不释放。
+    """
+    from app import models, node_client
+    import app.db as db_mod
+
+    r = await client.post("/api/deployments", json={
+        "model_name": "fence", "mem_per_replica_mb": 1600, "replica_count": 1})
+    dep_id = r.json()["id"]
+    dep = await wait_for(client, dep_id, {"AVAILABLE"}, timeout=10)
+    rid = dep["replicas"][0]["id"]
+    nid = dep["replicas"][0]["node_id"]
+
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "unreachable"})
+    await service.health_monitor_once()
+    dep = (await client.get(f"/api/deployments/{dep_id}")).json()
+    assert dep["status"] == "UNVERIFIED"
+    rep_before = db_mod.query_one("SELECT * FROM replicas WHERE id=?", (rid,))
+    assert rep_before["status"] == "UNVERIFIED"
+
+    real_query = node_client.query_replica
+    stale = node_client.CallResult(
+        ok=True, status_code=404, data={"status": "unknown"})  # 旧观测：节点无副本
+    gate = asyncio.Event()
+
+    async def flaky_query(base_url, replica_id, epoch):
+        if replica_id == rid:
+            await gate.wait()  # 挂住对账在途请求，制造交错窗口
+            return stale
+        return await real_query(base_url, replica_id, epoch)
+
+    monkeypatch.setattr(node_client, "query_replica", flaky_query)
+    reconcile_task = asyncio.create_task(service.reconcile(dep_id))
+    await asyncio.sleep(0.3)  # 确保对账已进入在途查询
+
+    # 交错窗口内由“更新的流程”推进副本（模拟撤销流程先落地，verify_seq +1）
+    with db_mod.tx() as conn:
+        service._set_replica(conn, rid, models.REP_RELEASING, error="更新流程先推进：撤销中")
+        service._evaluate(conn, dep_id)
+    seq_after = db_mod.query_one("SELECT verify_seq FROM replicas WHERE id=?", (rid,))["verify_seq"]
+    assert seq_after == rep_before["verify_seq"] + 1
+
+    gate.set()
+    rec = await reconcile_task
+    monkeypatch.undo()
+
+    # 旧的 unknown 结果被栅栏丢弃：副本仍是 RELEASING，没有被提前 RELEASED
+    cur = db_mod.query_one("SELECT * FROM replicas WHERE id=?", (rid,))
+    assert cur["status"] == "RELEASING" and cur["released_at"] is None
+    assert any("过期" in n for n in rec["reconcile_notes"])
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 1600  # 显存绝未被旧结果提前释放
+
+    # 恢复并完成真正对账：节点上副本仍在 -> 撤销 -> 确认释放，全链路收尾正常
+    await client.post(f"/api/nodes/{nid}/control", json={"mode": "normal"})
+    deadline = asyncio.get_event_loop().time() + 15
+    while asyncio.get_event_loop().time() < deadline:
+        await client.post(f"/api/deployments/{dep_id}/reconcile")
+        cur = db_mod.query_one("SELECT * FROM replicas WHERE id=?", (rid,))
+        if cur["status"] in {"RELEASED", "LOAD_FAILED"}:
+            break
+        await asyncio.sleep(0.25)
+    assert cur["status"] in {"RELEASED", "LOAD_FAILED"}
+    book = {n["node_id"]: n for n in (await client.get("/api/nodes")).json()}
+    assert book[nid]["used_mb"] == 0

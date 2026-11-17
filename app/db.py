@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS replicas (
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     confirmed_at   TEXT,
-    released_at    TEXT
+    released_at    TEXT,
+    verify_seq     INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_replicas_dep ON replicas(deployment_id);
 CREATE INDEX IF NOT EXISTS idx_replicas_node ON replicas(node_id);
@@ -70,6 +71,10 @@ def connect() -> sqlite3.Connection:
         _conn.execute("PRAGMA foreign_keys=ON")
         _conn.execute("PRAGMA busy_timeout=30000")
         _conn.executescript(SCHEMA)
+        # 轻量迁移：旧版本库没有 verify_seq 栅栏列时补齐
+        cols = {r["name"] for r in _conn.execute("PRAGMA table_info(replicas)").fetchall()}
+        if "verify_seq" not in cols:
+            _conn.execute("ALTER TABLE replicas ADD COLUMN verify_seq INTEGER NOT NULL DEFAULT 1")
     return _conn
 
 

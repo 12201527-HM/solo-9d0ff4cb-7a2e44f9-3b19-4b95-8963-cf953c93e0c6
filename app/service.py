@@ -59,19 +59,68 @@ def log_event(conn, event_type: str, detail: str, deployment_id: str | None = No
     )
 
 
-def mark_node_lost(node_id: str, error: str) -> None:
-    """业务调用发现传输层失联时联动节点状态（不依赖健康探测恰好撞上故障窗口）。
-    仅更新内存态；调用方已在事务内记录事件，此处不自行开事务以免嵌套提交。"""
+def _quarantine_loaded_on_node(conn, node_id: str, error: str) -> int:
+    """节点失联时把该节点上账本仍认为 LOADED 的副本转入待核（UNVERIFIED）。
+
+    关键约束：
+    - 只改 LOADED 副本；TIMEOUT/UNVERIFIED/RELEASING/LOADING 等保持原状态，
+      绝不撤销原本已加载的副本，也不释放显存（UNVERIFIED 仍在 RESERVED_STATUSES 内）；
+    - 幂等：重复失联探测/对账受阻不会反复写状态；
+    - 同步重估部署状态：AVAILABLE -> UNVERIFIED，值班页立即不再显示“可用”。
+    """
+    loaded = conn.execute(
+        "SELECT * FROM replicas WHERE node_id=? AND status=?",
+        (node_id, models.REP_LOADED),
+    ).fetchall()
+    dep_ids: set[str] = set()
+    for r in loaded:
+        _set_replica(conn, r["id"], models.REP_UNVERIFIED,
+                     error=f"承载节点失联（{error}），副本实际状态待恢复后核实，显存保留占用")
+        log_event(conn, "REPLICA_QUARANTINED",
+                  f"节点失联，已加载副本转待核：不撤销、不释放显存，恢复后核实当前轮副本",
+                  r["deployment_id"], r["id"], node_id)
+        dep_ids.add(r["deployment_id"])
+    for dep_id in dep_ids:
+        _evaluate(conn, dep_id)
+    return len(loaded)
+
+
+def mark_node_lost(node_id: str, error: str, conn=None) -> None:
+    """节点失联统一入口（健康探测、业务调用、对账受阻共用）。
+
+    仅在 online 由 True 翻转（或首次确认失联）时做副本隔离，避免重复事件；
+    内存态先更新，DB 处置走调用方事务（conn 给定时）或独立事务。
+    """
     rt = NODE_RUNTIME.get(node_id)
     if not rt:
         return
+    was_online = rt["online"]
     rt["last_check"] = now()
     rt["online"] = False
     rt["detail"] = error
 
+    def _do(c) -> None:
+        quarantined = _quarantine_loaded_on_node(c, node_id, error)
+        if was_online is not False or quarantined:
+            log_event(c, "NODE_LOST",
+                      f"{config.NODE_MAP[node_id].name} 失联：{error}，"
+                      f"已加载副本转待核并保留显存占用（{quarantined} 个），不擅自撤销",
+                      node_id=node_id)
 
-def mark_node_online(node_id: str, mode: str = "") -> None:
-    """业务调用成功时联动恢复；若此前为失联状态则安排自动对账（事务外执行）。"""
+    if conn is not None:
+        _do(conn)
+    else:
+        with db.tx() as c:
+            _do(c)
+
+
+def mark_node_online(node_id: str, mode: str = "", conn=None) -> None:
+    """业务调用成功/健康探测恢复时联动。
+
+    节点恢复绝不直接把待核部署改回可用——只安排自动对账，
+    由对账逐副本核实“当前轮（当前 epoch）副本确实已加载”后才恢复 AVAILABLE；
+    核实无副本则确认释放并转失败可重试，核实超时/再次失联则继续待核。
+    """
     rt = NODE_RUNTIME.get(node_id)
     if not rt:
         return
@@ -81,6 +130,20 @@ def mark_node_online(node_id: str, mode: str = "") -> None:
     rt["detail"] = "在线"
     if mode:
         rt["mode"] = mode
+
+    def _log(c) -> None:
+        if was_online is False:
+            log_event(c, "NODE_RECOVERED",
+                      f"{config.NODE_MAP[node_id].name} 恢复连通，触发自动对账："
+                      f"核实当前轮副本后才恢复可用，核实不上则确认释放",
+                      node_id=node_id)
+
+    if conn is not None:
+        _log(conn)
+    else:
+        with db.tx() as c:
+            _log(c)
+
     if was_online is False:
         dep_ids = [r["deployment_id"] for r in db.query(
             "SELECT DISTINCT deployment_id FROM replicas WHERE node_id=? AND status IN (%s)"
@@ -190,7 +253,10 @@ def create_deployment(model_name: str, mem_per_replica_mb: int, replica_count: i
 # ---------------------------------------------------------------- 状态流转
 def _set_replica(conn, rid: str, status: str, error: str | None = None,
                  confirmed: bool = False, released: bool = False) -> None:
-    sets = ["status=?", "updated_at=?"]
+    """副本状态机的唯一写入口：每次状态变更都递增 verify_seq，
+    使所有在途的旧观测（健康探测/轮询/对账/回执）在落库时失效，
+    杜绝交错流程中旧结果覆盖新状态或提前释放显存。"""
+    sets = ["status=?", "updated_at=?", "verify_seq=verify_seq+1"]
     params: list[Any] = [status, now()]
     if error is not None:
         sets.append("last_error=?")
@@ -203,6 +269,12 @@ def _set_replica(conn, rid: str, status: str, error: str | None = None,
         params.append(now())
     params.append(rid)
     conn.execute(f"UPDATE replicas SET {','.join(sets)} WHERE id=?", params)
+
+
+def _observation_fresh(cur, epoch: int, verify_seq: int) -> bool:
+    """栅栏校验：仅当副本仍处于发起观测时的 epoch 与 verify_seq，
+    观测结果才允许落地；任一项变化说明状态已被更新的流程推进，旧结果丢弃。"""
+    return cur["epoch"] == epoch and cur["verify_seq"] == verify_seq
 
 
 def _evaluate(conn, dep_id: str) -> None:
@@ -271,15 +343,16 @@ async def _load_replica(rid: str) -> None:
 
     with db.tx() as conn:
         cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rid,)).fetchone()
-        if cur["status"] != models.REP_LOADING or cur["epoch"] != rep["epoch"]:
-            return  # 已被重试/释放流程取代，迟到结果丢弃，不复活旧副本
+        # 栅栏：已被重试/释放/失联隔离推进，或 epoch 已变化 -> 迟到结果丢弃，不复活旧副本
+        if not _observation_fresh(cur, rep["epoch"], rep["verify_seq"]):
+            return
         if result.ok:
             log_event(conn, "LOAD_ACK", f"{node.name} 受理加载，等待确认", dep["id"], rid, node.node_id)
-            mark_node_online(node.node_id)
+            mark_node_online(node.node_id, conn=conn)
         elif result.transport_failed:
             _set_replica(conn, rid, models.REP_TIMEOUT, error=result.error)
             log_event(conn, "LOAD_TIMEOUT", result.error, dep["id"], rid, node.node_id)
-            mark_node_lost(node.node_id, result.error)
+            mark_node_lost(node.node_id, result.error, conn=conn)
             _evaluate(conn, dep["id"])
         else:
             # 节点明确拒绝/HTTP 故障：确认未占用，释放本侧预留
@@ -298,15 +371,17 @@ async def poll_loading() -> None:
         dep = db.query_one("SELECT * FROM deployments WHERE id=?", (rep["deployment_id"],))
         waited = (datetime.now(timezone.utc) -
                   datetime.fromisoformat(rep["updated_at"])).total_seconds()
+        # 发起观测前固定 epoch 与栅栏序号；落库时若已变化则整份结果作废
+        obs_epoch, obs_seq = rep["epoch"], rep["verify_seq"]
         result = await node_client.query_replica(node.base_url, rep["id"], rep["epoch"])
 
         with db.tx() as conn:
             cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rep["id"],)).fetchone()
-            if cur["status"] != models.REP_LOADING or cur["epoch"] != rep["epoch"]:
-                continue
+            if not _observation_fresh(cur, obs_epoch, obs_seq):
+                continue  # 状态已被更新的流程（重试/对账/失联隔离）推进，旧轮询结果丢弃
             remote = (result.data or {}).get("status") if result.ok else None
             if result.transport_failed:
-                mark_node_lost(node.node_id, result.error)
+                mark_node_lost(node.node_id, result.error, conn=conn)
                 if waited >= config.LOAD_TIMEOUT:
                     _set_replica(conn, rep["id"], models.REP_TIMEOUT,
                                  error=result.error or "节点失联，加载状态未知")
@@ -320,6 +395,7 @@ async def poll_loading() -> None:
                 _set_replica(conn, rep["id"], models.REP_LOADED, confirmed=True)
                 log_event(conn, "LOAD_CONFIRMED", f"{node.name} 确认加载完成",
                           dep["id"], rep["id"], node.node_id)
+                mark_node_online(node.node_id, conn=conn)
                 _evaluate(conn, dep["id"])
             elif remote == "failed":
                 _set_replica(conn, rep["id"], models.REP_LOAD_FAILED,
@@ -361,7 +437,9 @@ async def request_release(rid: str, reason: str) -> None:
     result = await node_client.unload(node.base_url, dep["model_name"], rid, rep["epoch"])
     with db.tx() as conn:
         cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rid,)).fetchone()
-        if cur["status"] != models.REP_RELEASING:
+        # 栅栏：卸载在途时副本若已被更新流程推进（例如恢复后核实为已加载），
+        # 迟到的卸载回执只能记录，绝不回退状态、绝不提前释放显存
+        if not _observation_fresh(cur, rep["epoch"], rep["verify_seq"]):
             return
         if result.transport_failed:
             conn.execute("UPDATE replicas SET last_error=? WHERE id=?",
@@ -378,12 +456,14 @@ async def poll_releasing() -> None:
     for rep in reps:
         node = config.NODE_MAP[rep["node_id"]]
         dep = db.query_one("SELECT * FROM deployments WHERE id=?", (rep["deployment_id"],))
+        obs_epoch, obs_seq = rep["epoch"], rep["verify_seq"]
         result = await node_client.query_replica(node.base_url, rep["id"], rep["epoch"])
         with db.tx() as conn:
             cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rep["id"],)).fetchone()
-            if cur["status"] != models.REP_RELEASING:
-                continue
+            if not _observation_fresh(cur, obs_epoch, obs_seq):
+                continue  # 旧轮询结果：状态已被对账/重试推进，丢弃
             if result.transport_failed:
+                mark_node_lost(node.node_id, result.error, conn=conn)
                 conn.execute("UPDATE replicas SET last_error=?,updated_at=? WHERE id=?",
                              (f"节点失联无法对账：{result.error}，继续保留占用", now(), rep["id"]))
                 continue
@@ -400,7 +480,10 @@ async def poll_releasing() -> None:
                           f"节点仍持有副本(remote={remote})，重新下发卸载",
                           dep["id"], rep["id"], node.node_id)
         if result.ok and (result.data or {}).get("status") not in ("unknown", "unloaded"):
-            await node_client.unload(node.base_url, dep["model_name"], rep["id"], rep["epoch"])
+            # 重新卸载前再取一次最新快照；栅栏序号已变化则放弃本次撤销
+            latest = db.query_one("SELECT * FROM replicas WHERE id=?", (rep["id"],))
+            if latest and latest["epoch"] == obs_epoch and latest["verify_seq"] == obs_seq:
+                await node_client.unload(node.base_url, dep["model_name"], rep["id"], rep["epoch"])
 
 
 async def reconcile(dep_id: str) -> dict:
@@ -418,24 +501,37 @@ async def reconcile(dep_id: str) -> dict:
         if rep["status"] in (models.REP_RELEASED, models.REP_LOAD_FAILED):
             continue
         node = config.NODE_MAP[rep["node_id"]]
+        # 发起核实前固定 epoch 与栅栏序号；落库时若已变化，说明健康探测/轮询/
+        # 另一轮对账已推进状态，本次（可能更旧的）核实结果整份丢弃
+        obs_epoch, obs_seq = rep["epoch"], rep["verify_seq"]
         result = await node_client.query_replica(node.base_url, rep["id"], rep["epoch"])
         with db.tx() as conn:
             cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rep["id"],)).fetchone()
+            if not _observation_fresh(cur, obs_epoch, obs_seq):
+                notes.append(f"{node.name} 的核实结果已过期（状态已被更新流程推进），本次结果丢弃")
+                log_event(conn, "RECONCILE_STALE_DROPPED",
+                          "旧核实结果到达时 verify_seq/epoch 已变化，丢弃且不改变占用",
+                          dep_id, cur["id"], node.node_id)
+                continue
             if result.transport_failed:
-                note = f"{node.name} 仍失联/不可达（{result.error}），副本 {cur['id']} 保持{models.REP_STATUS_CN[cur['status']]}并继续占用"
+                # 核实超时/再次失联：继续待核，保留显存；失联统一入口会隔离 LOADED 副本
+                mark_node_lost(node.node_id, result.error, conn=conn)
+                cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rep["id"],)).fetchone()
+                note = (f"{node.name} 仍失联/不可达（{result.error}），副本 {cur['id']} "
+                        f"保持{models.REP_STATUS_CN[cur['status']]}并继续占用显存，等待下次核实")
                 notes.append(note)
                 log_event(conn, "RECONCILE_BLOCKED", note, dep_id, cur["id"], node.node_id)
                 continue
             remote = (result.data or {}).get("status")
             st = cur["status"]
             if remote == "loaded":
-                mark_node_online(node.node_id)
+                mark_node_online(node.node_id, conn=conn)
                 if st in (models.REP_LOADING, models.REP_TIMEOUT, models.REP_UNVERIFIED):
-                    # 超时/待核后核实加载其实已成功：同一 epoch 的合法补确认
+                    # 恢复后核实当前轮（当前 epoch）副本确实已加载：合法补确认，部署才可恢复可用
                     _set_replica(conn, cur["id"], models.REP_LOADED, confirmed=True)
-                    notes.append(f"{node.name} 上副本实际已加载，补确认")
+                    notes.append(f"{node.name} 上当前轮副本实际已加载，核实通过并补确认")
                     log_event(conn, "RECONCILE_LOADED",
-                              "失联/超时后核实加载其实已成功，补确认",
+                              "失联/超时后核实当前轮副本确实已加载，补确认恢复可用",
                               dep_id, cur["id"], node.node_id)
                 elif st == models.REP_RELEASING:
                     notes.append(f"{node.name} 仍持有旧加载，继续撤销")
@@ -444,15 +540,16 @@ async def reconcile(dep_id: str) -> dict:
                 else:
                     notes.append(f"{node.name} 上副本正常加载中状态一致")
             elif remote in ("unknown", "unloaded"):
-                mark_node_online(node.node_id)
+                mark_node_online(node.node_id, conn=conn)
                 if st in (models.REP_TIMEOUT, models.REP_UNVERIFIED, models.REP_RELEASING):
+                    # 核实无副本：确认节点不占显存后才释放本侧账本占用，部署转失败可重试
                     _set_replica(conn, cur["id"], models.REP_RELEASED,
                                  error=f"对账确认节点无残留（remote={remote}）", released=True)
-                    notes.append(f"{node.name} 无残留，副本 {cur['id']} 确认释放")
+                    notes.append(f"{node.name} 无当前轮副本，副本 {cur['id']} 确认释放占用")
                     log_event(conn, "RECONCILE_RELEASED", "节点确认无副本，释放显存",
                               dep_id, cur["id"], node.node_id)
                 elif st == models.REP_LOADED:
-                    # 账本认为已加载，节点却没有——不一致，先待核再释放
+                    # 账本认为已加载，节点却没有——不一致，先待核再释放，绝不直接判可用
                     _set_replica(conn, cur["id"], models.REP_UNVERIFIED,
                                  error="对账不一致：账本为已加载，节点上不存在")
                     notes.append(f"{node.name} 对账不一致，副本转待核并将撤销")
@@ -465,6 +562,7 @@ async def reconcile(dep_id: str) -> dict:
                     log_event(conn, "RECONCILE_MISSING", "加载未生效",
                               dep_id, cur["id"], node.node_id)
             elif remote == "failed":
+                mark_node_online(node.node_id, conn=conn)
                 _set_replica(conn, cur["id"], models.REP_LOAD_FAILED,
                              error="节点上报 failed", released=True)
                 notes.append(f"{node.name} 上报失败，释放预留")
@@ -476,10 +574,14 @@ async def reconcile(dep_id: str) -> dict:
                     notes.append(f"{node.name} 上副本处于 {remote}，维持 {models.REP_STATUS_CN[st]}")
             _evaluate(conn, dep_id)
 
-    # 对账中新出现的待核/不一致副本，自动发起撤销
+    # 仅对已经处于 RELEASING 的副本重试撤销（幂等）。
+    # 关键：失联隔离产生的 UNVERIFIED 是“状态未知”的保护态，绝不能在对账尾部
+    # 自动撤销——节点可能仍真实持有当前轮副本；必须等恢复后核实：
+    # 核实仍加载 -> 补确认回 LOADED；核实无副本 -> 确认释放转失败可重试。
+    # 仅“账本 LOADED 但节点明确无副本”的不一致分支才会主动转 UNVERIFIED 并撤销。
     for rep in db.query(
-        "SELECT * FROM replicas WHERE deployment_id=? AND epoch=? AND status IN (?,?)",
-        (dep_id, dep["epoch"], models.REP_UNVERIFIED, models.REP_RELEASING),
+        "SELECT * FROM replicas WHERE deployment_id=? AND epoch=? AND status=?",
+        (dep_id, dep["epoch"], models.REP_RELEASING),
     ):
         await request_release(rep["id"], "对账后撤销旧加载")
 
@@ -550,25 +652,21 @@ def retry_deployment(dep_id: str) -> dict:
 
 # ---------------------------------------------------------------- 健康监测
 async def health_monitor_once() -> None:
+    """逐节点健康探测。
+
+    失联边沿：统一走 mark_node_lost —— LOADED 副本立即转待核（保留显存、不撤销），
+    部署由 AVAILABLE 变 UNVERIFIED；恢复边沿：只触发自动对账，
+    核实当前轮副本确实加载后才恢复 AVAILABLE，绝不凭“探活成功”直接改回可用。
+    """
     for n in config.NODES:
         result = await node_client.health(n.base_url)
         rt = NODE_RUNTIME[n.node_id]
-        was_online = rt["online"]
         rt["last_check"] = now()
         if result.ok:
             mark_node_online(n.node_id, (result.data or {}).get("mode", ""))
-            if was_online is False:
-                with db.tx() as conn:
-                    log_event(conn, "NODE_RECOVERED",
-                              f"{n.name} 健康探测恢复，触发自动对账", node_id=n.node_id)
         else:
-            rt["online"] = False
-            rt["detail"] = result.error
-            if was_online is not False:
-                with db.tx() as conn:
-                    log_event(conn, "NODE_LOST",
-                              f"{n.name} 健康探测失联：{result.error}，相关占用保留待核",
-                              node_id=n.node_id)
+            # 内部完成在线态翻转判断、LOADED 副本隔离与事件记录（独立事务）
+            mark_node_lost(n.node_id, result.error)
 
 
 # ---------------------------------------------------------------- 查询
